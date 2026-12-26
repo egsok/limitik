@@ -180,6 +180,8 @@ pub struct CodexCreditsState {
 pub struct AppUsageData {
     providers: BTreeMap<ProviderId, UsageData>,
     pub accounts: Vec<AccountUsage>,
+    /// Live tooltip status only. Never cache CLI output or errors.
+    pub antigravity_error: Option<crate::poller::PollError>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -368,7 +370,7 @@ impl FromIterator<(ProviderId, UsageData)> for AppUsageData {
     fn from_iter<T: IntoIterator<Item = (ProviderId, UsageData)>>(iter: T) -> Self {
         Self {
             providers: iter.into_iter().collect(),
-            accounts: Vec::new(),
+            ..Self::default()
         }
     }
 }

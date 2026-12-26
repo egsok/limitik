@@ -1,7 +1,5 @@
 use std::ffi::c_void;
 
-use crate::diagnose;
-
 const CRED_TYPE_GENERIC: u32 = 1;
 
 #[repr(C)]
@@ -22,12 +20,6 @@ struct CredentialW {
 
 #[link(name = "Advapi32")]
 extern "system" {
-    fn CredReadW(
-        target_name: *const u16,
-        type_: u32,
-        reserved_flags: u32,
-        credential: *mut *mut CredentialW,
-    ) -> i32;
     fn CredEnumerateW(
         filter: *const u16,
         flags: u32,
@@ -43,22 +35,6 @@ pub(super) struct StoredCredential {
     /// FILETIME of the last write, so callers can prefer the newest login.
     pub last_written: u64,
     pub secret: String,
-}
-
-pub(super) fn read_generic(target: &str) -> Option<String> {
-    let target_wide = wide(target);
-    let mut credential: *mut CredentialW = std::ptr::null_mut();
-    let ok = unsafe { CredReadW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
-    if ok == 0 || credential.is_null() {
-        diagnose::log(format!(
-            "unable to read Windows generic credential target {target}"
-        ));
-        return None;
-    }
-
-    let secret = unsafe { credential_secret(&*credential) };
-    unsafe { CredFree(credential as *mut c_void) };
-    secret
 }
 
 /// Every generic credential whose target starts with `prefix`. An empty

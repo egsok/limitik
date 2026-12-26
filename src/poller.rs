@@ -16,6 +16,10 @@ pub enum PollError {
     RequestFailed,
     NetworkError,
     UnexpectedResponse,
+    AgyMissing,
+    AgyTimeout,
+    AgyFailed,
+    AgyInvalidResponse,
     /// Preserve the last HTTP failure so account status can explain the result.
     HttpStatus(u16),
 }
@@ -34,6 +38,10 @@ impl PollError {
             Self::RequestFailed
                 | Self::NetworkError
                 | Self::UnexpectedResponse
+                | Self::AgyMissing
+                | Self::AgyTimeout
+                | Self::AgyFailed
+                | Self::AgyInvalidResponse
                 | Self::HttpStatus(_)
         ) && !self.is_auth()
     }
@@ -53,6 +61,18 @@ impl PollError {
                 .into(),
             Self::UnexpectedResponse => language
                 .text("Unexpected usage response; retrying at the next refresh")
+                .into(),
+            Self::AgyMissing => language
+                .text("agy.exe not found. Install Antigravity CLI 1.5.22+")
+                .into(),
+            Self::AgyTimeout => language
+                .text("agy usage timed out. Will retry at the next refresh")
+                .into(),
+            Self::AgyFailed => language
+                .text("agy usage failed. Check your CLI version and sign-in")
+                .into(),
+            Self::AgyInvalidResponse => language
+                .text("Unrecognized quota data. Check agy usage --json")
                 .into(),
             Self::HttpStatus(code) => {
                 let reason = ureq::http::StatusCode::from_u16(code)
@@ -155,6 +175,9 @@ pub fn merge_poll_progress(
     );
     let update = carry_forward_failures(update, previous, providers);
     let mut merged = previous.clone();
+    if providers.contains(ProviderId::Antigravity) {
+        merged.antigravity_error = update.antigravity_error;
+    }
     for (provider, usage) in update.iter() {
         merged.insert(provider, usage.clone());
     }
@@ -313,6 +336,9 @@ fn merge_poll_results(
                 data.insert(provider, usage);
             }
             Err(error) => {
+                if provider == ProviderId::Antigravity {
+                    data.antigravity_error = Some(error);
+                }
                 if enabled_providers.len() > 1 {
                     diagnose::log(format!(
                         "{} usage poll failed: {error:?}",
@@ -368,7 +394,7 @@ const PROVIDER_POLLERS: [ProviderPoller; 7] = [
     ProviderPoller {
         id: ProviderId::Antigravity,
         poll: antigravity::poll_antigravity,
-        credential_watch: antigravity_credential_watch_snapshot,
+        credential_watch: |_| Vec::new(),
     },
     ProviderPoller {
         id: ProviderId::OpenCode,
@@ -414,10 +440,6 @@ pub fn credential_watch_snapshot(mode: CredentialWatchMode) -> CredentialWatchSn
 
 fn codex_credential_watch_snapshot(_all_sources: bool) -> CredentialWatchSnapshot {
     codex::credential_watch_snapshot()
-}
-
-fn antigravity_credential_watch_snapshot(_all_sources: bool) -> CredentialWatchSnapshot {
-    vec![antigravity::antigravity_credential_watch_signature()]
 }
 
 fn build_agent() -> Result<ureq::Agent, PollError> {

@@ -714,6 +714,97 @@ fn grid_distinguishes_elapsed_resets_hours_and_days() {
 }
 
 #[test]
+fn stale_agy_pools_replace_every_timer_without_moving_the_grid() {
+    let (now, mut data) = example_readings();
+    let mut agy = data.get(ProviderId::Antigravity).unwrap().clone();
+    agy.session.percentage = 100.0;
+    agy.weekly.percentage = 20.0;
+    agy.external_pool = Some(Box::new(UsageData {
+        session: UsageSection {
+            available: true,
+            percentage: 15.0,
+            resets_at: Some(now - Duration::from_secs(30)),
+        },
+        weekly: UsageSection {
+            available: true,
+            percentage: 0.0,
+            resets_at: None,
+        },
+        ..Default::default()
+    }));
+    let mut theme = icons();
+    let runtime = ThemeRuntime::new(false, false, true).with_antigravity_pools(true, true, 1.0);
+    for palette in [
+        IconGridPalette::ServiceColors,
+        IconGridPalette::Graphite,
+        IconGridPalette::FullGraphite,
+    ] {
+        theme.apply_icon_grid_palette(palette);
+        for dark in [true, false] {
+            FIXED_RENDER.set(Some((now, dark)));
+            for stale in [true, false] {
+                let mut reading = agy.clone();
+                if stale {
+                    reading.mark_stale();
+                }
+                data.insert(ProviderId::Antigravity, reading);
+                let (width, height) = resolve_surface_size(&theme, 0, Some(&data), runtime);
+                assert_eq!((width, height), (304, 46));
+                let canvas = Canvas {
+                    width,
+                    height,
+                    ..Default::default()
+                };
+                let root = &theme.surfaces[0];
+                let (layers, warnings) =
+                    resolve_objects_for(root, &canvas, &root.children, Some(&data), runtime);
+                assert!(warnings.is_empty(), "{warnings:?}");
+                let ctx = DataContext::from_usage_with_runtime(Some(&data), &canvas, runtime);
+                for (row, reset) in [
+                    ("gemini-session", "time"),
+                    ("gemini-weekly", "days"),
+                    ("external-session", "now"),
+                    ("external-weekly", "unknown"),
+                ] {
+                    let text = |part: &str| {
+                        let id = format!("{part}-{row}-");
+                        let layer = layers
+                            .iter()
+                            .find(|layer| layer.source.id.starts_with(&id))?;
+                        let SceneContent::Text { template, .. } = &layer.source.content else {
+                            panic!("{id}")
+                        };
+                        Some(format_template(template, &ctx))
+                    };
+                    assert_eq!(text("stale").as_deref(), stale.then_some("!"));
+                    assert_eq!(text("dot").is_some(), !stale);
+                    let shown = if stale { "unknown" } else { reset };
+                    for part in ["time", "days", "now", "unknown"] {
+                        assert_eq!(text(part).is_some(), part == shown, "{row} {part}");
+                    }
+                    assert_eq!(text("unit").is_some(), shown == "days");
+                    if stale {
+                        assert_eq!(text("unknown").as_deref(), Some("--"));
+                    }
+                }
+                if std::env::var_os("LIMITS_ICON_SNAPSHOTS").is_some() {
+                    let image = render_theme_surface_with_runtime_at_scale(
+                        &theme,
+                        0,
+                        Some(&data),
+                        runtime,
+                        1.5,
+                    );
+                    assert!(image.warnings.is_empty(), "{:?}", image.warnings);
+                    save_preview(&image, dark, &format!("agy-{palette:?}-{dark}-{stale}"));
+                }
+            }
+            FIXED_RENDER.set(None);
+        }
+    }
+}
+
+#[test]
 fn grid_separates_missing_from_elapsed_resets_even_when_stale() {
     let (now, mut data) = example_readings();
     let after = |seconds| Some(now + Duration::from_secs(seconds));

@@ -329,6 +329,8 @@ fn append_account_result(
         });
     } else if let Some(Ok(usage)) = result {
         data.insert(target.provider, usage.clone());
+    } else if target.provider == ProviderId::Antigravity {
+        data.antigravity_error = result.and_then(|result| result.as_ref().err()).copied();
     }
 }
 
@@ -401,6 +403,61 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn agy_failure_survives_other_account_updates_until_both_pools_recover() {
+        let settings = settings();
+        let agy = ProviderId::Antigravity;
+        let enabled = ProviderSet::from_enabled([ProviderId::Claude, agy]);
+        let pools = |percent| UsageData {
+            external_pool: Some(Box::new(usage(50.0))),
+            ..usage(percent)
+        };
+        let previous = AppUsageData::from_iter([(agy, pools(20.0))]);
+        let failed = poll_accounts_with(enabled, &settings, |provider, _| {
+            if provider == agy {
+                Err(PollError::AgyTimeout)
+            } else {
+                Ok(usage(32.0))
+            }
+        })
+        .unwrap();
+        let visible = carry_forward_failures(failed, &previous, enabled);
+        assert!(visible.get(agy).unwrap().stale);
+        assert!(visible.antigravity_external().unwrap().stale);
+        assert_eq!(visible.antigravity_error, Some(PollError::AgyTimeout));
+        assert!(!has_paused_accounts(&visible));
+        assert_eq!(
+            visible.get(ProviderId::Claude).unwrap().session.percentage,
+            32.0
+        );
+
+        let other = poll_accounts_with(
+            ProviderSet::from_enabled([ProviderId::Claude]),
+            &settings,
+            |provider, _| {
+                assert_eq!(provider, ProviderId::Claude, "disabled CLI must not run");
+                Ok(usage(40.0))
+            },
+        )
+        .unwrap();
+        let pending = merge_poll_progress(other, &visible, &settings);
+        assert_eq!(pending.antigravity_error, Some(PollError::AgyTimeout));
+        let fresh = AppUsageData::from_iter([(agy, pools(70.0))]);
+        let recovered = merge_poll_progress(fresh, &pending, &settings);
+        assert_eq!(recovered.antigravity_error, None);
+        assert_eq!(recovered.get(agy).unwrap().session.percentage, 70.0);
+        assert!(!recovered.get(agy).unwrap().stale);
+        assert!(!recovered.antigravity_external().unwrap().stale);
+        assert_eq!(
+            recovered
+                .get(ProviderId::Claude)
+                .unwrap()
+                .session
+                .percentage,
+            40.0
+        );
     }
 
     #[test]

@@ -1,59 +1,128 @@
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-use std::time::{Duration, SystemTime};
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{build_agent, parse_iso8601, windows_credentials, PollError};
-use crate::diagnose;
+use super::{parse_iso8601, PollError};
 use crate::models::{limit_slug, UsageData, UsageLimit, UsageSection};
 
-const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
-const EXPIRY_SKEW: Duration = Duration::from_secs(60);
-// The daily summary returns the "Gemini 4 Argon" group only for the agy CLI
-// form of the UA; "antigravity", "antigravity/cli/0.0.1" and other forms omit it.
-const ANTIGRAVITY_USER_AGENT: &str = "antigravity/cli/1.4.0";
-const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-];
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_OUTPUT: u64 = 1024 * 1024;
 
-#[derive(Deserialize)]
-struct AntigravityAuthFile {
-    token: AntigravityTokenData,
+pub(super) fn poll_antigravity() -> Result<UsageData, PollError> {
+    let local = crate::known_folders::local_app_data_dir().ok_or(PollError::AgyMissing)?;
+    let mut child = usage_command(&local)?.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            PollError::AgyMissing
+        } else {
+            PollError::AgyFailed
+        }
+    })?;
+    let output = wait_for_usage(&mut child, USAGE_TIMEOUT)?;
+    parse_usage(&output)
+}
+
+// Only the official per-user install. Never search PATH or the current directory.
+pub(super) fn usage_command(local: &Path) -> Result<Command, PollError> {
+    if !local.is_absolute() {
+        return Err(PollError::AgyMissing);
+    }
+    let mut command = Command::new(local.join(r"agy\bin\agy.exe"));
+    command
+        .args(["usage", "--json"])
+        .current_dir(local)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    Ok(command)
+}
+
+pub(super) fn wait_for_usage(child: &mut Child, timeout: Duration) -> Result<Vec<u8>, PollError> {
+    let result = collect_output(child, timeout);
+    if result.is_err() && child.kill().is_ok() {
+        let _ = child.wait();
+    }
+    result
+}
+
+fn collect_output(child: &mut Child, timeout: Duration) -> Result<Vec<u8>, PollError> {
+    let start = Instant::now();
+    let stdout = child.stdout.take().ok_or(PollError::AgyFailed)?;
+    // Drain while the CLI runs: waiting for exit first can deadlock on a full pipe.
+    let reader = std::thread::Builder::new()
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            stdout
+                .take(MAX_OUTPUT + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| PollError::AgyFailed)?;
+            if bytes.len() as u64 > MAX_OUTPUT {
+                return Err(PollError::AgyInvalidResponse);
+            }
+            Ok(bytes)
+        })
+        .map_err(|_| PollError::AgyFailed)?;
+
+    // Bound both waits, even if another process inherited the write handle.
+    while !reader.is_finished() {
+        if start.elapsed() >= timeout {
+            return Err(PollError::AgyTimeout);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let bytes = reader.join().map_err(|_| PollError::AgyFailed)??;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(bytes),
+            Ok(None) if start.elapsed() >= timeout => return Err(PollError::AgyTimeout),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            _ => return Err(PollError::AgyFailed),
+        }
+    }
 }
 
 #[derive(Deserialize)]
-struct AntigravityTokenData {
-    access_token: String,
-    expiry: Option<String>,
+struct UsageResponse {
+    status: String,
+    command: Option<UsageCommand>,
 }
 
 #[derive(Deserialize)]
-struct AntigravityLoadResponse {
-    #[serde(rename = "cloudaicompanionProject")]
-    project: Option<String>,
+struct UsageCommand {
+    name: String,
+    data: AntigravityQuotaSummaryResponse,
 }
 
-#[derive(Deserialize)]
-pub(super) struct AntigravityModelsResponse {
-    pub(super) models: HashMap<String, AntigravityModelInfo>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct AntigravityModelInfo {
-    #[serde(rename = "quotaInfo")]
-    pub(super) quota_info: Option<AntigravityQuotaInfo>,
-}
-
-#[derive(Clone, Deserialize)]
-pub(super) struct AntigravityQuotaInfo {
-    #[serde(rename = "remainingFraction")]
-    remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
-    reset_time: Option<String>,
+pub(super) fn parse_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
+    let response: UsageResponse =
+        serde_json::from_slice(bytes).map_err(|_| PollError::AgyInvalidResponse)?;
+    if response.status != "SUCCESS" {
+        return Err(PollError::AgyFailed);
+    }
+    let command = response
+        .command
+        .filter(|command| command.name == "usage")
+        .ok_or(PollError::AgyInvalidResponse)?;
+    for group in command.data.groups.iter().flatten() {
+        for bucket in group.buckets.iter().flatten() {
+            if bucket
+                .remaining_fraction
+                .is_some_and(|fraction| !(0.0..=1.0).contains(&fraction))
+            {
+                return Err(PollError::AgyInvalidResponse);
+            }
+        }
+    }
+    antigravity_usage_from_summary(command.data)
+        .filter(|data| {
+            data.session.available || data.weekly.available || data.external_pool.is_some()
+        })
+        .ok_or(PollError::AgyInvalidResponse)
 }
 
 #[derive(Deserialize)]
@@ -63,7 +132,7 @@ pub(super) struct AntigravityQuotaSummaryResponse {
 
 #[derive(Deserialize)]
 pub(super) struct AntigravityQuotaSummaryGroup {
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
     description: Option<String>,
     buckets: Option<Vec<AntigravityQuotaSummaryBucket>>,
@@ -71,317 +140,15 @@ pub(super) struct AntigravityQuotaSummaryGroup {
 
 #[derive(Clone, Deserialize)]
 pub(super) struct AntigravityQuotaSummaryBucket {
-    #[serde(rename = "bucketId")]
+    #[serde(rename = "bucketId", alias = "id")]
     bucket_id: Option<String>,
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
     window: Option<String>,
-    #[serde(rename = "remainingFraction")]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction")]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
+    #[serde(rename = "resetTime", alias = "reset_time")]
     reset_time: Option<String>,
-}
-
-pub(super) fn poll_antigravity() -> Result<UsageData, PollError> {
-    let creds = match read_antigravity_credentials() {
-        Some(creds) => creds,
-        None => {
-            diagnose::log("Antigravity usage poll failed: no Antigravity credentials found");
-            return Err(PollError::NoCredentials);
-        }
-    };
-
-    poll_with_credentials(&creds, fetch_antigravity_usage)
-}
-
-fn poll_with_credentials(
-    creds: &AntigravityTokenData,
-    fetch: impl FnOnce(&str) -> Result<UsageData, PollError>,
-) -> Result<UsageData, PollError> {
-    if creds.access_token.is_empty() {
-        return Err(PollError::AuthRequired);
-    }
-    if parse_iso8601(creds.expiry.as_deref())
-        .is_some_and(|expiry| expiry <= SystemTime::now() + EXPIRY_SKEW)
-    {
-        return Err(PollError::TokenExpired);
-    }
-    fetch(&creds.access_token)
-}
-
-pub(super) fn antigravity_credential_watch_signature() -> String {
-    let Some(content) = windows_credentials::read_generic(ANTIGRAVITY_CREDENTIAL_TARGET) else {
-        return format!("{ANTIGRAVITY_CREDENTIAL_TARGET}|missing");
-    };
-
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!(
-        "{ANTIGRAVITY_CREDENTIAL_TARGET}|present|{}|{}",
-        content.len(),
-        hasher.finish()
-    )
-}
-
-pub(super) fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
-    select_antigravity_usage(ANTIGRAVITY_ENDPOINTS, |base_url| {
-        fetch_antigravity_usage_from_endpoint(base_url, token)
-    })
-}
-
-pub(super) fn select_antigravity_usage(
-    endpoints: &[&str],
-    mut fetch: impl FnMut(&str) -> Result<(UsageData, AntigravitySource), PollError>,
-) -> Result<UsageData, PollError> {
-    let mut model_fallback: Option<UsageData> = None;
-    let mut auth_error = false;
-    let mut last_error = PollError::RequestFailed;
-
-    for base_url in endpoints {
-        match fetch(base_url) {
-            // A quota summary names every window it has; it is authoritative
-            // for both pools, so later endpoints are neither asked nor merged.
-            Ok((data, AntigravitySource::Summary)) => return Ok(data),
-            // Model quotas do not name their window; keep them only as a last
-            // resort in case no endpoint answers with a summary.
-            Ok((data, AntigravitySource::Models)) => {
-                model_fallback.get_or_insert(data);
-            }
-            Err(PollError::AuthRequired) => auth_error = true,
-            Err(error) => last_error = error,
-        }
-    }
-
-    if let Some(data) = model_fallback {
-        return Ok(data);
-    }
-    if auth_error {
-        Err(PollError::AuthRequired)
-    } else {
-        Err(last_error)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AntigravitySource {
-    Summary,
-    Models,
-}
-
-pub(super) fn fetch_antigravity_usage_from_endpoint(
-    base_url: &str,
-    token: &str,
-) -> Result<(UsageData, AntigravitySource), PollError> {
-    let project = fetch_antigravity_project(base_url, token)?;
-    let summary_result = if let Some(project) = project.as_deref() {
-        match fetch_antigravity_quota_summary(base_url, token, project) {
-            Ok(data) => Some(data),
-            Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
-            Err(error) => {
-                diagnose::log(format!(
-                    "Antigravity retrieveUserQuotaSummary failed: {error:?}"
-                ));
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // Per-model quotas do not say which window (5h or weekly) they belong to,
-    // so when the summary answered, both pools are taken from it alone and the
-    // models request is skipped.
-    if let Some(data) = summary_result {
-        return Ok((data, AntigravitySource::Summary));
-    }
-    let models_result = fetch_antigravity_models_response(base_url, token, project.as_deref());
-
-    match models_result {
-        Ok(models) => antigravity_usage_from_models(&models)
-            .map(|data| (data, AntigravitySource::Models))
-            .ok_or(PollError::RequestFailed),
-        Err(err) => Err(err),
-    }
-}
-
-/// Fallback when the quota summary is unavailable: Gemini models only.
-pub(super) fn antigravity_usage_from_models(
-    models: &AntigravityModelsResponse,
-) -> Option<UsageData> {
-    let gemini = best_gemini_model_quota(models);
-    // Claude/GPT model quotas do not say whether they are the 5h or the weekly
-    // window, so the external pool is left as "no limit data" here rather
-    // than guessed.
-    Some(UsageData {
-        session: gemini?,
-        ..Default::default()
-    })
-}
-
-pub(super) fn best_gemini_model_quota(models: &AntigravityModelsResponse) -> Option<UsageSection> {
-    best_antigravity_section(models.models.iter().filter_map(|(model, info)| {
-        if !model.starts_with("gemini") {
-            return None;
-        }
-        let quota = info.quota_info.as_ref().cloned()?;
-        antigravity_section_from_quota(quota)
-    }))
-}
-
-pub(super) fn fetch_antigravity_project(
-    base_url: &str,
-    token: &str,
-) -> Result<Option<String>, PollError> {
-    let agent = build_agent()?;
-    let body = serde_json::json!({
-        "metadata": {
-            "ideType": "ANTIGRAVITY"
-        }
-    });
-
-    let mut resp = match agent
-        .post(&format!("{base_url}/v1internal:loadCodeAssist"))
-        .header("Authorization", &format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
-        .send_json(&body)
-        .and_then(super::check_http_status)
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(code)) if code == 401 || code == 403 => {
-            diagnose::log(format!(
-                "Antigravity loadCodeAssist returned auth error status {code}"
-            ));
-            return Err(PollError::AuthRequired);
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity loadCodeAssist request failed", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    let response: AntigravityLoadResponse = match resp.body_mut().read_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error("unable to parse Antigravity loadCodeAssist response", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    Ok(response.project.filter(|project| !project.is_empty()))
-}
-
-pub(super) fn fetch_antigravity_models_response(
-    base_url: &str,
-    token: &str,
-    project: Option<&str>,
-) -> Result<AntigravityModelsResponse, PollError> {
-    let agent = build_agent()?;
-    let body = match project {
-        Some(project) => serde_json::json!({ "project": project }),
-        None => serde_json::json!({}),
-    };
-
-    let mut resp = match agent
-        .post(&format!("{base_url}/v1internal:fetchAvailableModels"))
-        .header("Authorization", &format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
-        .send_json(&body)
-        .and_then(super::check_http_status)
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(code)) if code == 401 || code == 403 => {
-            diagnose::log(format!(
-                "Antigravity fetchAvailableModels returned auth error status {code}"
-            ));
-            return Err(PollError::AuthRequired);
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity fetchAvailableModels request failed", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    let response: AntigravityModelsResponse = match resp.body_mut().read_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error(
-                "unable to parse Antigravity fetchAvailableModels response",
-                error,
-            );
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    Ok(response)
-}
-
-#[allow(dead_code)]
-pub(super) fn fetch_antigravity_model_quota(
-    base_url: &str,
-    token: &str,
-    project: Option<&str>,
-) -> Result<UsageSection, PollError> {
-    let response = fetch_antigravity_models_response(base_url, token, project)?;
-
-    best_antigravity_section(response.models.into_iter().filter_map(|(model, info)| {
-        let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
-            return None;
-        }
-        antigravity_section_from_quota(quota)
-    }))
-    .ok_or(PollError::RequestFailed)
-}
-
-pub(super) fn fetch_antigravity_quota_summary(
-    base_url: &str,
-    token: &str,
-    project: &str,
-) -> Result<UsageData, PollError> {
-    let agent = build_agent()?;
-    let body = serde_json::json!({ "project": project });
-
-    let mut resp = match agent
-        .post(&format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
-        .header("Authorization", &format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
-        .send_json(&body)
-        .and_then(super::check_http_status)
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::StatusCode(code)) if code == 401 || code == 403 => {
-            return Err(PollError::AuthRequired);
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity retrieveUserQuotaSummary request failed", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    let response: AntigravityQuotaSummaryResponse = match resp.body_mut().read_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error(
-                "unable to parse Antigravity retrieveUserQuotaSummary response",
-                error,
-            );
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    antigravity_usage_from_summary(response).ok_or(PollError::RequestFailed)
-}
-
-pub(super) fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
-    let remaining = quota.remaining_fraction?.clamp(0.0, 1.0);
-    Some(UsageSection {
-        available: true,
-        percentage: (1.0 - remaining) * 100.0,
-        resets_at: parse_iso8601(quota.reset_time.as_deref()),
-    })
 }
 
 pub(super) fn antigravity_section_from_summary_bucket(
@@ -404,9 +171,8 @@ pub(super) fn antigravity_usage_from_summary(
     let mut other_groups = Vec::new();
     let mut merged_gemini = None;
 
-    // A summary that returns a group list (even an empty one) answered
-    // authoritatively: no recognised window means "no limit data", not a
-    // failure to be papered over with model quotas or another endpoint.
+    // Keep an empty summary distinct from missing groups. The CLI caller
+    // additionally requires at least one usable quota before replacing cache.
     let answered = response.groups.is_some();
     let groups = response.groups.unwrap_or_default();
     let limits = antigravity_limits_from_summary_groups(&groups);
@@ -598,69 +364,4 @@ pub(super) fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummar
                         .is_some_and(|name| name.to_ascii_lowercase().contains("gemini"))
             })
         })
-}
-
-pub(super) fn best_antigravity_section<I>(sections: I) -> Option<UsageSection>
-where
-    I: IntoIterator<Item = UsageSection>,
-{
-    sections.into_iter().max_by(|a, b| {
-        a.percentage
-            .partial_cmp(&b.percentage)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.resets_at.cmp(&b.resets_at))
-    })
-}
-
-pub(super) fn is_antigravity_display_model(model: &str) -> bool {
-    model.starts_with("gemini")
-        || model.starts_with("claude")
-        || model.starts_with("gpt")
-        || model.starts_with("image")
-        || model.starts_with("imagen")
-}
-
-fn read_antigravity_credentials() -> Option<AntigravityTokenData> {
-    let content = windows_credentials::read_generic(ANTIGRAVITY_CREDENTIAL_TARGET)?;
-    let auth: AntigravityAuthFile = serde_json::from_str(&content).ok()?;
-    (!auth.token.access_token.is_empty()).then_some(auth.token)
-}
-
-#[cfg(test)]
-mod auth_tests {
-    use super::*;
-    #[test]
-    fn expired_tokens_wait_for_the_provider_without_a_usage_request() {
-        let creds = AntigravityTokenData {
-            access_token: "expired".into(),
-            expiry: Some("2020-01-01T00:00:00Z".into()),
-        };
-        assert_eq!(
-            poll_with_credentials(&creds, |_| panic!("expired token must stay passive")),
-            Err(PollError::TokenExpired)
-        );
-    }
-    #[test]
-    fn provider_auth_errors_are_not_retried_or_refreshed() {
-        let creds = AntigravityTokenData {
-            access_token: "existing".into(),
-            expiry: None,
-        };
-        let mut calls = 0;
-        let result = poll_with_credentials(&creds, |token| {
-            calls += 1;
-            assert_eq!(token, "existing");
-            Err(PollError::AuthRequired)
-        });
-        assert_eq!(result, Err(PollError::AuthRequired));
-        assert_eq!(calls, 1);
-    }
-    #[test]
-    fn credential_files_with_refresh_tokens_remain_readable_but_unused() {
-        let auth: AntigravityAuthFile = serde_json::from_str(
-            r#"{"token":{"access_token":"existing","refresh_token":"unused"}}"#,
-        )
-        .unwrap();
-        assert!(poll_with_credentials(&auth.token, |_| Ok(UsageData::default())).is_ok());
-    }
 }

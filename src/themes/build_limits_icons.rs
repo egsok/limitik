@@ -54,6 +54,7 @@ pub fn theme(variant: Option<&str>) -> Value {
                     other => other,
                 };
                 let row = format!("{service}-{kind}");
+                let agy = matches!(service, "gemini" | "external");
                 let ink = if variant.is_some() {
                     palette
                 } else {
@@ -85,7 +86,7 @@ pub fn theme(variant: Option<&str>) -> Value {
                     render.clone()
                 };
                 let layer = |part: &str, x: f64, width: u32| {
-                    // The tilde flags old readings. Keep the service and gauge legible.
+                    // Keep the service and gauge legible on stale rows.
                     // Missing resets are quieter on dark taskbars only. Service
                     // colours have no contrast to spare on light ones.
                     let (dim, full) = match part {
@@ -183,12 +184,20 @@ pub fn theme(variant: Option<&str>) -> Value {
                 layers.push(dot);
                 let mut marker = layer("stale", 105.5, 8);
                 marker["render"] = json!(format!("{render} && ({stale})"));
-                marker["content"] = text("~", "center", value);
-                // Leave breathing room beside 100% at fractional scales.
-                marker["content"]["font_size"] = json!("10");
+                if agy {
+                    marker["content"] = reading("!", "center");
+                } else {
+                    marker["content"] = text("~", "center", value);
+                    // Leave breathing room beside 100% at fractional scales.
+                    marker["content"]["font_size"] = json!("10");
+                }
                 layers.push(marker);
                 let left = format!("{key}.reset.seconds");
-                let known = format!("{render} && {key}.reset.unix > 0");
+                let mut has_reset = format!("{key}.reset.unix > 0");
+                if agy {
+                    has_reset.push_str(&format!(" && !({stale})"));
+                }
+                let known = format!("{render} && {has_reset}");
                 let mut time = layer("time", 113.0, 34);
                 time["render"] = json!(format!("{known} && {left} > 0 && {left} < 86400"));
                 time["content"] = reading(&format!("{{{left}:duration_grid}}"), "left");
@@ -215,7 +224,7 @@ pub fn theme(variant: Option<&str>) -> Value {
                 elapsed["content"] = reading(now, "left");
                 layers.push(elapsed);
                 let mut unknown = layer("unknown", 113.0, 31);
-                unknown["render"] = json!(format!("{known_reading} && {key}.reset.unix <= 0"));
+                unknown["render"] = json!(format!("{known_reading} && !({has_reset})"));
                 unknown["content"] = reading("--", "left");
                 layers.push(unknown);
             }

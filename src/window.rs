@@ -1388,6 +1388,13 @@ fn tray_error_lines(
             )
         })
         .collect();
+    if providers.contains(ProviderId::Antigravity)
+        && failure.is_none_or(|failure| failure.provider != ProviderId::Antigravity)
+    {
+        if let Some(error) = data.and_then(|data| data.antigravity_error) {
+            lines.push(format!("Antigravity: {}", error.message(language)));
+        }
+    }
     if let Some(failure) = failure.filter(|failure| providers.contains(failure.provider)) {
         if !data.is_some_and(|data| {
             data.accounts
@@ -3102,22 +3109,14 @@ fn do_poll_once_inner(hwnd: HWND) {
             {
                 return;
             }
-            let auth_watch = match failure.error {
-                poller::PollError::AuthRequired
-                | poller::PollError::TokenExpired
-                | poller::PollError::HttpStatus(401 | 403) => {
-                    let mode = poller::CredentialWatchMode::ActiveSource(failure.provider);
-                    Some((mode, poller::credential_watch_snapshot(mode)))
-                }
-                poller::PollError::NoCredentials => {
-                    let mode = poller::CredentialWatchMode::AllSources(failure.provider);
-                    Some((mode, poller::credential_watch_snapshot(mode)))
-                }
-                poller::PollError::RequestFailed
-                | poller::PollError::NetworkError
-                | poller::PollError::UnexpectedResponse
-                | poller::PollError::HttpStatus(_) => None,
-            };
+            let auth_watch = if failure.error.is_auth() {
+                Some(poller::CredentialWatchMode::ActiveSource(failure.provider))
+            } else if failure.error == poller::PollError::NoCredentials {
+                Some(poller::CredentialWatchMode::AllSources(failure.provider))
+            } else {
+                None
+            }
+            .map(|mode| (mode, poller::credential_watch_snapshot(mode)));
             // Distinguish auth-required errors from transient errors.
             let (notify_auth_error, cache_data, cache_poll_ok) = {
                 let mut state = lock_state();
@@ -3724,6 +3723,48 @@ mod tray_usage_summary_tests {
             },
             weekly_label: weekly_label.map(str::to_string),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn agy_errors_explain_missing_readings_in_both_tooltips() {
+        use crate::poller::{PollError, PollFailure};
+        let provider = ProviderId::Antigravity;
+        let enabled = ProviderSet::from_enabled([provider]);
+        let disabled = ProviderSet::from_enabled([ProviderId::Codex]);
+        for (error, en, ru) in [
+            (PollError::AgyMissing, "not found", "Не найден"),
+            (PollError::AgyTimeout, "timed out", "Время ожидания"),
+            (PollError::AgyFailed, "sign-in", "Проверьте версию"),
+            (
+                PollError::AgyInvalidResponse,
+                "Unrecognized",
+                "Не удалось прочитать",
+            ),
+        ] {
+            let failure = Some(PollFailure { provider, error });
+            let mut data = AppUsageData::default();
+            data.antigravity_error = Some(error);
+            for (language, expected) in [
+                (LanguageId::English, en),
+                (LanguageId::from_code("ru").unwrap(), ru),
+            ] {
+                let lines = tray_error_lines(None, failure, enabled, language);
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].contains(expected));
+                assert_eq!(
+                    tray_error_lines(Some(&data), None, enabled, language),
+                    lines
+                );
+                assert_eq!(
+                    tray_error_lines(Some(&data), failure, enabled, language),
+                    lines
+                );
+                assert!(tray_error_lines(Some(&data), failure, disabled, language).is_empty());
+            }
+            let cached: AppUsageData =
+                serde_json::from_value(serde_json::to_value(&data).unwrap()).unwrap();
+            assert!(cached.antigravity_error.is_none());
         }
     }
 

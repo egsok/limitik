@@ -4,6 +4,17 @@ Notable changes to Limitik (formerly Claude Code Usage Monitor) are documented h
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with
 changes grouped into Added, Changed, Fixed, and Removed where applicable.
 
+## Unreleased
+
+### Fixed
+
+- Gemini and external model quotas now refresh through `agy usage --json`
+  after the Antigravity sign-in change. Both old and new sign-ins need
+  Antigravity CLI 1.5.22 or later. Limitik no longer reads Google tokens.
+- Icon Grid marks stale Gemini and Ext percentages with `!` and replaces
+  the countdown with `--`. The widget and tray tooltips explain the failure
+  even when other services refresh successfully.
+
 ## [2.24.2] - 2026-12-26
 
 ### Fixed

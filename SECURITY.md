@@ -26,7 +26,9 @@ exposed, revoke or rotate them through the affected provider.
 ## Scope and supported versions
 
 The monitor reads local credentials for enabled providers, including Claude
-Code, Codex, Google Antigravity, OpenCode Go, Cursor, and Grok Build. Reports about
+Code, Codex, OpenCode Go, Cursor, and Grok Build. For Google Antigravity,
+the monitor runs the installed CLI's `agy usage --json` command and leaves
+credential handling to the CLI. Reports about
 credential exposure, unsafe credential handling, unintended network requests,
 update verification, or dependencies used by the app are welcome. See
 [updater verification](docs/updater.md) for the updater's trust boundary.

@@ -48,10 +48,33 @@ fn provider_sources_cannot_launch_agents_or_copy_credentials() {
             && path.file_name().unwrap() != "tests.rs"
         {
             let source = std::fs::read_to_string(path).unwrap();
+            let agy = path.file_name().unwrap() == "antigravity.rs";
+            if agy {
+                assert_eq!(source.matches("Command::new(").count(), 1);
+                assert_eq!(source.matches(".args(").count(), 1);
+                assert!(source.contains(r#".args(["usage", "--json"])"#));
+                for forbidden in [
+                    ".arg(",
+                    ".raw_arg(",
+                    "windows_credentials",
+                    "access_token",
+                    "refresh_token",
+                    "ureq",
+                    "build_agent",
+                ] {
+                    assert!(
+                        !source.contains(forbidden),
+                        "forbidden in Antigravity: {forbidden}"
+                    );
+                }
+            }
             for line in source.lines().filter(|line| line.contains("Command::new(")) {
                 assert!(
                     path.file_name().unwrap() == "claude.rs"
-                        && line.trim() == "Command::new(\"wsl.exe\")",
+                        && line.trim() == "Command::new(\"wsl.exe\")"
+                        || agy
+                            && line.trim()
+                                == r#"let mut command = Command::new(local.join(r"agy\bin\agy.exe"));"#,
                     "unapproved subprocess in {}: {line}",
                     path.display()
                 );
@@ -59,6 +82,9 @@ fn provider_sources_cannot_launch_agents_or_copy_credentials() {
             for forbidden in [
                 "cli_refresh_",
                 "oauth2.googleapis.com/token",
+                "gemini:antigravity",
+                "cloudcode-pa.",
+                "CredReadW",
                 "CredWrite",
                 "fs::copy(",
                 "powershell.exe",
@@ -140,11 +166,6 @@ fn usage_with_session_percent(percentage: f64) -> UsageData {
 
 #[test]
 fn antigravity_keeps_reported_idle_windows_without_resets() {
-    let quota = serde_json::from_str(r#"{"remainingFraction":1}"#).unwrap();
-    let section = super::antigravity::antigravity_section_from_quota(quota).unwrap();
-    assert!(section.available);
-    assert_eq!(section.percentage, 0.0);
-    assert!(section.resets_at.is_none());
     let summary = serde_json::from_str(
         r#"{
         "groups":[{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":1}]}]
@@ -301,7 +322,7 @@ fn returns_first_error_when_no_enabled_provider_succeeds() {
         |provider| match provider {
             ProviderId::Claude => Err(PollError::AuthRequired),
             ProviderId::Codex => Err(PollError::RequestFailed),
-            ProviderId::Antigravity => Err(PollError::NoCredentials),
+            ProviderId::Antigravity => Err(PollError::AgyMissing),
             ProviderId::OpenCode => Err(PollError::NoCredentials),
             ProviderId::Cursor => Err(PollError::NoCredentials),
             ProviderId::Grok => Err(PollError::NoCredentials),
@@ -421,7 +442,7 @@ fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
         |provider| match provider {
             ProviderId::Claude => unreachable!("claude code is disabled"),
             ProviderId::Codex => Ok(usage_with_session_percent(42.0)),
-            ProviderId::Antigravity => Err(PollError::NoCredentials),
+            ProviderId::Antigravity => Err(PollError::AgyFailed),
             ProviderId::OpenCode => unreachable!("OpenCode is disabled"),
             ProviderId::Cursor => unreachable!("Cursor is disabled"),
             ProviderId::Grok => unreachable!("Grok is disabled"),
@@ -431,6 +452,7 @@ fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
     .expect("codex data should keep the poll successful");
 
     assert!(data.get(ProviderId::Antigravity).is_none());
+    assert_eq!(data.antigravity_error, Some(PollError::AgyFailed));
     assert_eq!(
         data.get(ProviderId::Codex).unwrap().session.percentage,
         42.0
@@ -477,6 +499,49 @@ fn cursor_failure_does_not_block_codex_when_both_are_enabled() {
         data.get(ProviderId::Codex).unwrap().session.percentage,
         42.0
     );
+}
+
+#[test]
+fn agy_usage_reads_both_pools_from_structured_data_only() {
+    let raw = br#"{"status":"SUCCESS","response":"ignored","command":{"name":"usage","data":{
+        "groups":[
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":1}]},
+            {"name":"Gemini Models","description":"Includes Argon","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.26,
+                 "reset_time":"2026-12-26T21:33:49Z"}]}
+        ]}}}"#;
+    let actual = antigravity::parse_usage(raw).unwrap();
+    assert!(actual.session.available && actual.weekly.available);
+    assert_eq!(actual.session.percentage.round(), 74.);
+    assert_eq!(actual.weekly.percentage.round(), 20.);
+    assert_eq!(
+        actual.session.resets_at,
+        parse_iso8601(Some("2026-12-26T21:33:49Z"))
+    );
+    assert_eq!(actual.limits.len(), 3);
+    let external = actual.external_pool.unwrap();
+    assert!(!external.session.available);
+    assert!(external.weekly.available);
+    assert_eq!(external.weekly.percentage, 0.);
+}
+
+#[test]
+fn agy_usage_failure_never_publishes_a_fake_zero_or_free_text() {
+    for body in [
+        r#"not json"#,
+        r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[]}}}"#,
+        r#"{"status":"SUCCESS","command":{"name":"other","data":{"groups":[]}}}"#,
+        r#"{"status":"SUCCESS","response":"Gemini 5h 100%"}"#,
+        r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":1.2}]}]}}}"#,
+        r#"{"status":"SUCCESS","command":{"name":"login","data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.4}]}]}}}"#,
+        r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.4}]}]}}}"#,
+        r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#,
+        r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly","remaining_count":0}]}]}}}"#,
+    ] {
+        assert!(antigravity::parse_usage(body.as_bytes()).is_err());
+    }
 }
 
 #[test]
@@ -719,108 +784,98 @@ fn antigravity_gemini_weekly_reset_projection_tests() {
 }
 
 #[test]
-fn antigravity_models_quota_extracts_gemini_and_external_correctly() {
-    let models_json = r#"{
-        "models": {
-            "gemini-2.5-flash": {
-                "quotaInfo": {
-                    "remainingFraction": 0.66,
-                    "resetTime": "2026-10-17T16:00:00Z"
-                }
-            },
-            "gemini-3-flash": {
-                "quotaInfo": {
-                    "remainingFraction": 0.80,
-                    "resetTime": "2026-10-17T16:00:00Z"
-                }
-            },
-            "claude-sonnet-4-6": {
-                "quotaInfo": {
-                    "remainingFraction": 0.02,
-                    "resetTime": "2099-10-22T18:00:00Z"
-                }
-            }
-        }
-    }"#;
-    let resp: antigravity::AntigravityModelsResponse = serde_json::from_str(models_json).unwrap();
-    let gemini = antigravity::best_gemini_model_quota(&resp).expect("gemini quota exists");
-    assert!((gemini.percentage - 34.0).abs() < 0.001);
+fn agy_command_is_fixed_to_the_absolute_user_install_and_usage_only() {
+    use std::path::Path;
+    for unsafe_dir in ["", ".", "agy", r"C:relative"] {
+        assert_eq!(
+            antigravity::usage_command(Path::new(unsafe_dir)).unwrap_err(),
+            PollError::AgyMissing
+        );
+    }
+    let local = Path::new(r"C:\test user\AppData\Local");
+    let command = antigravity::usage_command(local).unwrap();
+    assert_eq!(command.get_program(), local.join(r"agy\bin\agy.exe"));
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["usage", "--json"]);
+    assert_eq!(command.get_current_dir(), Some(local));
+    for mode in [
+        CredentialWatchMode::AllSources(ProviderId::Antigravity),
+        CredentialWatchMode::ActiveSource(ProviderId::Antigravity),
+    ] {
+        assert!(credential_watch_snapshot(mode).is_empty());
+    }
 }
 
 #[test]
-fn antigravity_first_summary_wins_and_model_quotas_are_only_a_last_resort() {
-    use antigravity::AntigravitySource::{Models, Summary};
-    use std::cell::RefCell;
-
-    let with_session = |percentage| UsageData {
-        session: UsageSection {
-            available: true,
-            percentage,
-            resets_at: None,
-        },
-        ..Default::default()
+fn agy_output_is_bounded_and_reaped() {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Run just this test in a child process, never the installed CLI.
+    const CASE: &str = "LIMITIK_TEST_AGY_CHILD";
+    if let Ok(case) = std::env::var(CASE) {
+        match case.as_str() {
+            "hang" => std::thread::sleep(Duration::from_secs(30)),
+            "exit" => panic!("synthetic command failure"),
+            "large" => std::io::stdout()
+                .write_all(&vec![b'x'; 128 * 1024])
+                .unwrap(),
+            "oversize" => std::io::stdout()
+                .write_all(&vec![b'x'; 1024 * 1024 + 1])
+                .unwrap(),
+            _ => panic!("unexpected test case"),
+        }
+        return;
+    }
+    let run = |case, timeout| {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "poller::tests::agy_output_is_bounded_and_reaped",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let result = antigravity::wait_for_usage(&mut child, timeout);
+        assert!(child.try_wait().unwrap().is_some(), "{case} still running");
+        result
     };
-    let endpoints = ["a", "b", "c"];
-
-    // A weekly-only summary is final: the next endpoint's model quota must not
-    // fill its 5h window, and later endpoints are not asked at all.
-    let asked = RefCell::new(Vec::new());
-    let data = antigravity::select_antigravity_usage(&endpoints, |url| {
-        asked.borrow_mut().push(url.to_string());
-        match url {
-            "a" => Err(PollError::RequestFailed),
-            "b" => Ok((
-                UsageData {
-                    weekly: with_session(40.0).session,
-                    ..Default::default()
-                },
-                Summary,
-            )),
-            _ => Ok((with_session(80.0), Models)),
-        }
-    })
-    .unwrap();
-    assert!(!data.session.available);
-    assert!(data.weekly.available);
-    assert_eq!(data.weekly.percentage, 40.0);
-    assert_eq!(*asked.borrow(), ["a", "b"]);
-
-    // An authoritative empty summary overrides an earlier model fallback.
-    let data = antigravity::select_antigravity_usage(&endpoints, |url| match url {
-        "a" => Ok((with_session(30.0), Models)),
-        "b" => Ok((UsageData::default(), Summary)),
-        _ => panic!("later endpoints must not be asked after a summary"),
-    })
-    .unwrap();
-    assert!(!data.session.available && !data.weekly.available);
-
-    // Without any summary the model quota is used.
-    let data = antigravity::select_antigravity_usage(&endpoints, |url| match url {
-        "a" => Ok((with_session(30.0), Models)),
-        _ => Err(PollError::RequestFailed),
-    })
-    .unwrap();
-    assert!((data.session.percentage - 30.0).abs() < 0.001);
+    let timeout = Duration::from_secs(10);
+    assert!(run("large", timeout).unwrap().len() >= 128 * 1024);
+    assert_eq!(run("exit", timeout).unwrap_err(), PollError::AgyFailed);
+    assert_eq!(
+        run("oversize", timeout).unwrap_err(),
+        PollError::AgyInvalidResponse
+    );
+    assert_eq!(
+        run("hang", Duration::from_millis(150)).unwrap_err(),
+        PollError::AgyTimeout
+    );
 }
 
 #[test]
-fn antigravity_model_fallback_reports_only_gemini_models() {
-    let models: antigravity::AntigravityModelsResponse = serde_json::from_str(
-        r#"{"models":{
-            "gemini-3-pro":{"quotaInfo":{"remainingFraction":0.9}},
-            "claude-opus-4-6-thinking":{"quotaInfo":{"remainingFraction":0.1}},
-            "gpt-oss-120b-medium":{"quotaInfo":{"remainingFraction":0.5}},
-            "imagen-4":{"quotaInfo":{"remainingFraction":0.0}}
-        }}"#,
-    )
-    .unwrap();
-    let usage = antigravity::antigravity_usage_from_models(&models).expect("usage");
-    assert!(
-        (usage.session.percentage - 10.0).abs() < 0.001,
-        "Gemini pool must ignore Claude/GPT/image models"
-    );
-    // Model quotas do not name their window, so the external pool is not guessed.
-    assert!(usage.external_pool.is_none());
+fn agy_only_retries_on_schedule_without_waiting_for_credentials() {
+    let provider = ProviderId::Antigravity;
+    let enabled = ProviderSet::from_enabled([provider]);
+    for error in [
+        PollError::AgyMissing,
+        PollError::AgyFailed,
+        PollError::AgyTimeout,
+        PollError::AgyInvalidResponse,
+    ] {
+        let failure = poll_with(enabled, |_| Err(error)).unwrap_err();
+        assert_eq!(failure, PollFailure { provider, error });
+        assert!(failure.error.is_transient());
+        assert!(!failure.error.is_auth());
+        assert_ne!(failure.error, PollError::NoCredentials);
+    }
+    let fresh = poll_with(enabled, |_| Ok(usage_with_session_percent(25.0))).unwrap();
+    assert_eq!(fresh.antigravity_error, None);
+    assert!(!fresh.get(provider).unwrap().stale);
 }
 
 #[test]

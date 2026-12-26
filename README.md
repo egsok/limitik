@@ -66,7 +66,7 @@ Limitik uses the sign-in you already have. It never asks for a password.
 | --- | --- |
 | Claude Code | Sign in with the CLI or the Claude desktop app. Windows and WSL are both detected. |
 | Codex | Sign in to the Codex CLI. |
-| Google Antigravity | Sign in to Antigravity. |
+| Google Antigravity | Sign in to [Antigravity CLI 1.5.22 or newer](USER_GUIDE.md#google-antigravity). A Gemini API key alone does not provide quota readings. |
 | Cursor | Sign in to Cursor. |
 | Grok Build | Run `grok login`. |
 | GitHub Copilot | Sign in with the Copilot CLI (`copilot`, then `/login`) or `gh auth login`. |
@@ -76,12 +76,15 @@ Environment variables and other details are in the [user guide](USER_GUIDE.md#pr
 
 ## Data and privacy
 
-- **No server of ours.** Limitik reads your local sign-in and asks each enabled
-  service for usage directly. There is no telemetry or analytics.
+- **No server of ours.** Limitik gets usage from the services you enable.
+  There is no telemetry or analytics.
+- **Antigravity.** On scheduled and manual refreshes, Limitik runs only
+  [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) for this
+  provider. The CLI handles sign-in. Limitik never reads Google tokens or starts an agent session.
 - **Your credentials stay as they are.** Limitik does not change provider files.
   When a login expires, you renew it in the provider's own app.
 - **It does not spend your limits.** Claude usage comes only from
-  `GET /api/oauth/usage`, never from test messages. Limitik does not launch agent CLIs.
+  `GET /api/oauth/usage`, never from test messages. Limitik does not start agents.
 - **It does not hammer the services.** Automatic refreshes wait at least the interval
   you set. The one exception is a single repeat when the Claude login changes during
   a refresh. Every refresh respects the server's `Retry-After`.
@@ -89,6 +92,10 @@ Environment variables and other details are in the [user guide](USER_GUIDE.md#pr
 Apart from the services, Limitik contacts GitHub to check for new versions.
 
 ## Troubleshooting
+
+**Gemini or Ext shows `!` and `--` in Icon Grid.** The percentage is the last
+known reading. Hover over the widget or tray icon for the reason. Limitik tries
+again at the next refresh, even if other services are working.
 
 **No readings or an error.** Hover over the tray icon to see the reason, or look at
 **Settings → Providers → Accounts**. An expired login is fixed by signing in again in
