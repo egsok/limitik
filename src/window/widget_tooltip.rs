@@ -85,28 +85,7 @@ fn content(owner: HWND) -> Option<(String, bool, HWND)> {
     {
         return None;
     }
-    let errors = tray_error_lines(
-        state.data.as_ref(),
-        state.last_poll_failure,
-        state.providers,
-        state.language,
-    );
-    let text = if !errors.is_empty() {
-        errors.join("\n")
-    } else if let Some(data) = state.data.as_ref().filter(|_| state.last_poll_ok) {
-        usage_summary_lines(
-            data,
-            state.providers,
-            state.language,
-            state.usage_countdown,
-            state.show_antigravity_gemini,
-            state.show_antigravity_external,
-            Some(SystemTime::now()),
-        )
-        .join("\n")
-    } else {
-        String::new()
-    };
+    let text = summary_text(state);
     Some((
         if text.is_empty() {
             state.language.strings().window_title.to_string()
@@ -116,6 +95,34 @@ fn content(owner: HWND) -> Option<(String, bool, HWND)> {
         theme::is_dark_mode(),
         controller_for(state.hwnd.to_hwnd()),
     ))
+}
+
+pub(super) fn summary_text(state: &AppState) -> String {
+    let mut lines = tray_error_lines(
+        state.data.as_ref(),
+        state.last_poll_failure,
+        state.providers,
+        state.language,
+    );
+    if let Some(data) = state.data.as_ref().filter(|_| state.last_poll_ok) {
+        let mut providers = state.providers;
+        if data.antigravity_error.is_some() && providers.contains(ProviderId::Antigravity) {
+            // The error already explains this provider. Never show its stale countdown.
+            providers.set(ProviderId::Antigravity, false);
+        } else if !lines.is_empty() {
+            return lines.join("\n");
+        }
+        lines.extend(usage_summary_lines(
+            data,
+            providers,
+            state.language,
+            state.usage_countdown,
+            state.show_antigravity_gemini,
+            state.show_antigravity_external,
+            Some(SystemTime::now()),
+        ));
+    }
+    lines.join("\n")
 }
 
 fn set_theme(window: HWND, dark: bool) {

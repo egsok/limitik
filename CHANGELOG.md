@@ -14,6 +14,8 @@ changes grouped into Added, Changed, Fixed, and Removed where applicable.
 - Icon Grid marks stale Gemini and Ext percentages with `!` and replaces
   the countdown with `--`. The widget and tray tooltips explain the failure
   even when other services refresh successfully.
+- An early timer tick now waits only for the remaining time after a slow or
+  manual refresh. It could previously skip a full polling interval.
 
 ## [2.24.2] - 2026-12-26
 

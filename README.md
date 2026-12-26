@@ -78,7 +78,8 @@ Environment variables and other details are in the [user guide](USER_GUIDE.md#pr
 
 - **No server of ours.** Limitik gets usage from the services you enable.
   There is no telemetry or analytics.
-- **Antigravity.** On scheduled and manual refreshes, Limitik runs only
+- **Antigravity.** When enabled, Limitik checks quotas at startup, on a schedule,
+  when you change providers or accounts, and on manual refresh. It runs only
   [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) for this
   provider. The CLI handles sign-in. Limitik never reads Google tokens or starts an agent session.
 - **Your credentials stay as they are.** Limitik does not change provider files.
@@ -97,9 +98,9 @@ Apart from the services, Limitik contacts GitHub to check for new versions.
 known reading. Hover over the widget or tray icon for the reason. Limitik tries
 again at the next refresh, even if other services are working.
 
-**No readings or an error.** Hover over the tray icon to see the reason, or look at
-**Settings → Providers → Accounts**. An expired login is fixed by signing in again in
-the provider's app. Then press **Refresh now**.
+**No readings or an error.** Hover over the tray icon to see the reason. For Claude
+and Codex, you can also check **Settings → Providers → Accounts**. If your login
+expired, sign in again in the provider's app. Then press **Refresh now**.
 
 **Still not working.** Turn on logging in **Diagnostics**, repeat the problem, copy the log
 and open an [issue](https://github.com/egsok/limitik/issues). Remove account names and other

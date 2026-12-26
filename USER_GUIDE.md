@@ -84,6 +84,7 @@ Each column holds up to three rows. A dollar
 sign marks a separate balance row. Dim rows with a tilde show the last known readings.
 For Gemini and Ext, a failed refresh shows `!` beside the last percentage and
 `--` in place of the countdown. Hover over the widget or tray icon for the cause.
+At startup, cached readings also show these marks until the first refresh finishes.
 Below one day, the countdown always shows hours and minutes. For example,
 `0:45` means 45 minutes and `0:00` means less than a minute. Longer
 countdowns show days with the unit set apart (`6.5 d`), rounded down to
@@ -179,8 +180,9 @@ the detected session.
 Sign in to Antigravity CLI 1.5.22 or later. Limitik looks for
 `%LOCALAPPDATA%\agy\bin\agy.exe` in the Windows Local AppData folder.
 If either Antigravity pool is enabled, one [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/)
-request covers both pools on each scheduled or manual refresh. Limitik does
-not install the CLI, start sign-in, or read Google credentials.
+request covers both pools at startup, on a schedule, after provider or account
+changes, and on manual refresh. Limitik does not install the CLI, start sign-in,
+or read Google credentials.
 
 If the command fails, check the CLI version and sign-in, then click **Refresh now**.
 The command requires an account with quota information. A Gemini API key alone

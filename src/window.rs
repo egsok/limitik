@@ -2786,9 +2786,21 @@ fn request_poll(hwnd: HWND) {
     request_poll_inner(hwnd, true);
 }
 
-/// Request a timer-driven poll without extending an already-running poll cycle.
+/// Only the window owner can reset a Win32 window timer. If a slow poll or a
+/// manual refresh moved the deadline, wait just the remainder on the UI thread.
 fn request_scheduled_poll(hwnd: HWND) {
-    request_poll_inner(hwnd, false);
+    let interval = match lock_state().as_ref() {
+        Some(state) if state.polling_enabled => state.poll_interval_ms,
+        _ => return,
+    };
+    let wait = automatic_poll_wait_ms(*LAST_POLL.lock().unwrap(), Instant::now(), interval);
+    let next = if wait == 0 { interval } else { wait };
+    unsafe {
+        set_controller_timer(Some(hwnd), TIMER_POLL, next, None);
+    }
+    if wait == 0 {
+        request_poll_inner(hwnd, false);
+    }
 }
 
 fn request_poll_inner(hwnd: HWND, queue_if_busy: bool) {
@@ -2931,33 +2943,38 @@ fn scheduled_poll_needed() -> bool {
 
 // All timer and credential-recovery paths share this gate and POLL_IN_FLIGHT.
 // Measure from completion so a slow provider cannot compress Claude's interval.
-fn automatic_poll_due(last: Option<Instant>, now: Instant, interval_ms: u32) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(interval_ms.into()))
+#[derive(Clone, Copy)]
+struct CompletedPoll {
+    finished: Instant,
+    cooldown_ms: u32,
+}
+
+static LAST_POLL: Mutex<Option<CompletedPoll>> = Mutex::new(None);
+
+fn automatic_poll_wait_ms(last: Option<CompletedPoll>, now: Instant, interval_ms: u32) -> u32 {
+    let Some(last) = last else { return 0 };
+    let delay = Duration::from_millis(interval_ms.max(last.cooldown_ms).into());
+    delay
+        .saturating_sub(now.duration_since(last.finished))
+        .as_nanos()
+        .div_ceil(1_000_000) as u32
 }
 
 fn do_poll_once(hwnd: HWND, automatic: bool) {
-    static LAST_COMPLETED: Mutex<Option<Instant>> = Mutex::new(None);
     let interval = match lock_state().as_ref() {
         Some(state) if state.polling_enabled => state.poll_interval_ms,
         _ => return,
     };
-    if automatic && !automatic_poll_due(*LAST_COMPLETED.lock().unwrap(), Instant::now(), interval) {
+    if automatic && automatic_poll_wait_ms(*LAST_POLL.lock().unwrap(), Instant::now(), interval) > 0
+    {
         return;
     }
     let started = Instant::now();
     do_poll_once_inner(hwnd);
-    *LAST_COMPLETED.lock().unwrap() = Some(Instant::now());
-    let next = lock_state()
-        .as_ref()
-        .filter(|state| state.polling_enabled)
-        .map(|state| poller::retry_delay_ms(state.poll_interval_ms, started));
-    // Re-arm from completion rather than skipping the next periodic tick and
-    // accidentally doubling the selected interval after every successful call.
-    if let Some(next) = next {
-        unsafe {
-            SetTimer(Some(hwnd), TIMER_POLL, next, None);
-        }
-    }
+    *LAST_POLL.lock().unwrap() = Some(CompletedPoll {
+        cooldown_ms: poller::retry_delay_ms(0, started),
+        finished: Instant::now(),
+    });
 }
 
 fn do_poll_once_inner(hwnd: HWND) {
@@ -3037,7 +3054,6 @@ fn do_poll_once_inner(hwnd: HWND) {
                 .map(|state| state.language)
                 .unwrap_or(LanguageId::English);
             let cache_data = data.clone();
-            let mut next_poll_ms = None;
             if let Some(s) = state.as_mut() {
                 let retry = poller::account_retry_delay_ms(
                     &data,
@@ -3048,12 +3064,10 @@ fn do_poll_once_inner(hwnd: HWND) {
                 s.last_poll_ok = true;
                 s.last_poll_failure = None;
 
-                if let Some(retry) = retry {
+                if retry.is_some() {
                     s.retry_count = s.retry_count.saturating_add(1);
-                    next_poll_ms = Some(poller::retry_delay_ms(retry, poll_started));
                 } else if s.retry_count > 0 {
                     s.retry_count = 0;
-                    next_poll_ms = Some(s.poll_interval_ms);
                 }
                 s.auth_error_paused_polling = false;
                 s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource(
@@ -3062,11 +3076,6 @@ fn do_poll_once_inner(hwnd: HWND) {
                 s.auth_watch_snapshot.clear();
             }
             drop(state);
-            if let Some(interval) = next_poll_ms {
-                unsafe {
-                    SetTimer(Some(hwnd), TIMER_POLL, interval, None);
-                }
-            }
             match app_settings::save_usage_cache(&cache_data, true) {
                 Ok(()) => diagnose::log_lazy(|| {
                     format!(
@@ -3137,6 +3146,11 @@ fn do_poll_once_inner(hwnd: HWND) {
                             );
                             s.data = Some(carried);
                         }
+                        if failure.provider == ProviderId::Antigravity {
+                            s.data
+                                .get_or_insert_with(AppUsageData::default)
+                                .antigravity_error = Some(failure.error);
+                        }
                     }
                     s.last_poll_ok = false;
                     s.last_poll_failure = Some(failure);
@@ -3150,24 +3164,15 @@ fn do_poll_once_inner(hwnd: HWND) {
                             s.auth_watch_mode = watch_mode;
                             s.auth_watch_snapshot = watch_snapshot;
                             s.retry_count = s.retry_count.saturating_add(1);
-                            unsafe {
-                                let _ = KillTimer(Some(hwnd), TIMER_POLL);
-                                let _ = KillTimer(Some(hwnd), TIMER_COUNTDOWN);
-                                SetTimer(Some(hwnd), TIMER_POLL, s.poll_interval_ms, None);
-                            }
                         }
                         _ => {
-                            // Transient errors: exponential backoff, respecting server cooldowns.
+                            // The next automatic poll also respects server cooldowns.
                             s.auth_error_paused_polling = false;
                             s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource(
                                 s.providers.first().unwrap_or_default(),
                             );
                             s.auth_watch_snapshot.clear();
                             s.retry_count = s.retry_count.saturating_add(1);
-                            let retry_ms = poller::retry_delay_ms(s.poll_interval_ms, poll_started);
-                            unsafe {
-                                SetTimer(Some(hwnd), TIMER_POLL, retry_ms, None);
-                            }
                         }
                     }
                 }
@@ -3727,6 +3732,25 @@ mod tray_usage_summary_tests {
     }
 
     #[test]
+    fn widget_keeps_other_readings_when_antigravity_fails() {
+        use super::placement_regression_tests::{placement, state_for};
+        let mut state = state_for(ThemeDocument::starter(), placement("taskbar"));
+        state.last_poll_ok = true;
+        state.providers = ProviderSet::from_enabled([ProviderId::Antigravity, ProviderId::Codex]);
+        let mut data = AppUsageData::default();
+        data.insert(ProviderId::Antigravity, usage(87.0, 23.0, None));
+        data.insert(ProviderId::Codex, usage(42.0, 11.0, None));
+        data.antigravity_error = Some(poller::PollError::AgyMissing);
+        state.data = Some(data);
+        let text = widget_tooltip::summary_text(&state);
+        assert!(text.contains("not found") && text.contains("42.0%"));
+        assert!(!text.contains("87.0%"));
+        state.data.as_mut().unwrap().antigravity_error = None;
+        let text = widget_tooltip::summary_text(&state);
+        assert!(!text.contains("not found") && text.contains("87.0%"));
+    }
+
+    #[test]
     fn agy_errors_explain_missing_readings_in_both_tooltips() {
         use crate::poller::{PollError, PollFailure};
         let provider = ProviderId::Antigravity;
@@ -4091,29 +4115,45 @@ mod credential_watch_worker_tests {
     #[test]
     fn automatic_cycles_wait_after_any_completed_poll() {
         let completed = Instant::now();
+        let last = CompletedPoll {
+            finished: completed,
+            cooldown_ms: 0,
+        };
         for interval in [60_000, 300_000, 900_000, 3_600_000] {
-            assert!(automatic_poll_due(None, completed, interval));
+            assert_eq!(automatic_poll_wait_ms(None, completed, interval), 0);
             // Reset, provider failure, credential change and a tick following
             // manual refresh all enter the same automatic gate.
             for elapsed in [0, 5_000, 30_000, interval - 1] {
-                assert!(!automatic_poll_due(
-                    Some(completed),
-                    completed + Duration::from_millis(elapsed.into()),
-                    interval
-                ));
+                let now = completed + Duration::from_millis(elapsed.into());
+                assert_eq!(
+                    automatic_poll_wait_ms(Some(last), now, interval),
+                    interval - elapsed
+                );
             }
-            assert!(automatic_poll_due(
-                Some(completed),
-                completed + Duration::from_millis(interval.into()),
-                interval
-            ));
+            let now = completed + Duration::from_millis(interval.into());
+            assert_eq!(automatic_poll_wait_ms(Some(last), now, interval), 0);
         }
         // Changing the setting uses the new value without forgetting the poll.
-        assert!(!automatic_poll_due(
-            Some(completed),
-            completed + Duration::from_secs(60),
-            900_000
-        ));
+        let now = completed + Duration::from_secs(60);
+        assert_eq!(automatic_poll_wait_ms(Some(last), now, 900_000), 840_000);
+    }
+
+    #[test]
+    fn early_timer_after_manual_refresh_waits_only_the_remainder() {
+        let start = Instant::now();
+        let mut last = CompletedPoll {
+            finished: start + Duration::from_secs(33),
+            cooldown_ms: 0,
+        };
+        let tick = start + Duration::from_secs(300);
+        let wait = |poll, now| automatic_poll_wait_ms(Some(poll), now, 300_000);
+        assert_eq!(wait(last, tick), 33_000);
+        let due = tick + Duration::from_secs(33);
+        assert_eq!(wait(last, due - Duration::from_micros(1)), 1);
+        assert_eq!(wait(last, due), 0);
+        last.cooldown_ms = 360_000;
+        assert_eq!(wait(last, due), 60_000);
+        assert_eq!(wait(last, due + Duration::from_secs(60)), 0);
     }
 
     #[test]

@@ -528,6 +528,12 @@ fn agy_usage_reads_both_pools_from_structured_data_only() {
 }
 
 #[test]
+fn agy_usage_reports_command_failure_even_without_quota_data() {
+    let body = br#"{"status":"ERROR","command":{"name":"usage"}}"#;
+    assert_eq!(antigravity::parse_usage(body), Err(PollError::AgyFailed));
+}
+
+#[test]
 fn agy_usage_failure_never_publishes_a_fake_zero_or_free_text() {
     for body in [
         r#"not json"#,

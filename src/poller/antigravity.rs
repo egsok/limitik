@@ -95,7 +95,7 @@ struct UsageResponse {
 #[derive(Deserialize)]
 struct UsageCommand {
     name: String,
-    data: AntigravityQuotaSummaryResponse,
+    data: Option<AntigravityQuotaSummaryResponse>,
 }
 
 pub(super) fn parse_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
@@ -104,11 +104,12 @@ pub(super) fn parse_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
     if response.status != "SUCCESS" {
         return Err(PollError::AgyFailed);
     }
-    let command = response
+    let summary = response
         .command
         .filter(|command| command.name == "usage")
+        .and_then(|command| command.data)
         .ok_or(PollError::AgyInvalidResponse)?;
-    for group in command.data.groups.iter().flatten() {
+    for group in summary.groups.iter().flatten() {
         for bucket in group.buckets.iter().flatten() {
             if bucket
                 .remaining_fraction
@@ -118,7 +119,7 @@ pub(super) fn parse_usage(bytes: &[u8]) -> Result<UsageData, PollError> {
             }
         }
     }
-    antigravity_usage_from_summary(command.data)
+    antigravity_usage_from_summary(summary)
         .filter(|data| {
             data.session.available || data.weekly.available || data.external_pool.is_some()
         })
