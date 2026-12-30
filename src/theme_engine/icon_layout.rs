@@ -1,14 +1,26 @@
 use super::{icon_rows::GROUPS, DataContext, ProviderId, ThemeRuntime};
 
 impl DataContext {
-    pub(super) fn insert_icon_layout(&mut self, runtime: ThemeRuntime, claude_waiting: bool) {
-        // Saved copies of Icon Grid use `grid` and would draw a row without a
-        // reading as 0%, so only `cells` holds places for waiting rows.
-        self.insert_icon_cells("grid", runtime, false);
-        self.insert_icon_cells("cells", runtime, claude_waiting);
+    pub(super) fn insert_icon_layout(
+        &mut self,
+        runtime: ThemeRuntime,
+        claude_waiting: bool,
+        codex_waiting: bool,
+    ) {
+        // Saved themes draw 0% for placeholders they don't understand.
+        // `grid` knows none, `cells` knows only Claude.
+        self.insert_icon_cells("grid", runtime, false, false);
+        self.insert_icon_cells("cells", runtime, claude_waiting, false);
+        self.insert_icon_cells("slots", runtime, claude_waiting, codex_waiting);
     }
 
-    fn insert_icon_cells(&mut self, cells: &str, runtime: ThemeRuntime, claude_waiting: bool) {
+    fn insert_icon_cells(
+        &mut self,
+        cells: &str,
+        runtime: ThemeRuntime,
+        claude_waiting: bool,
+        codex_waiting: bool,
+    ) {
         let mut columns: Vec<Vec<String>> = Vec::new();
         for &(service, windows) in GROUPS {
             let enabled = match service {
@@ -27,9 +39,12 @@ impl DataContext {
             for window in windows {
                 let key = format!("{service}.{window}");
                 let available = self.get(&format!("{key}.available")) == Some(1.0);
-                let waiting = claude_waiting
-                    && !available
-                    && matches!(key.as_str(), "claude.session" | "claude.weekly");
+                let waiting = !available
+                    && match key.as_str() {
+                        "claude.session" | "claude.weekly" => claude_waiting,
+                        "codex.weekly" => codex_waiting,
+                        _ => false,
+                    };
                 let visible = enabled && (available || waiting);
                 self.insert(&format!("{cells}.{key}.visible"), visible as u8 as f64);
                 self.insert(&format!("{cells}.{key}.waiting"), waiting as u8 as f64);

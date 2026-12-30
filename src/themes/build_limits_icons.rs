@@ -10,7 +10,7 @@ pub fn theme(variant: Option<&str>) -> Value {
     theme["name"] = spec["name"].clone();
     let root = &mut theme["surfaces"][0];
     root["name"] = spec["description"].clone();
-    root["width"] = json!("4 + max(1, cells.columns) * 150");
+    root["width"] = json!("4 + max(1, slots.columns) * 150");
     let mut layers = Vec::new();
     if variant.is_none() {
         layers.push(spec["divider"].clone());
@@ -37,7 +37,7 @@ pub fn theme(variant: Option<&str>) -> Value {
         ] {
             layers.push(json!({
                 "id": format!("{part}-{mode}"), "name": part,
-                "render": format!("{condition} && !cells.columns"),
+                "render": format!("{condition} && !slots.columns"),
                 "x": "9", "y": y, "width": "136", "height": "15",
                 "mouse_events": {"click": "show_dashboard()"},
                 "content": text(caption, "center", &palette["label"])
@@ -47,7 +47,7 @@ pub fn theme(variant: Option<&str>) -> Value {
             let service = provider.rsplit('.').next().unwrap();
             for &window in windows {
                 let key = format!("{provider}.{window}");
-                let slot = format!("cells.{key}");
+                let slot = format!("slots.{key}");
                 let kind = match window {
                     "model.fable" => "fable",
                     "five_hour" => "session",
@@ -78,8 +78,11 @@ pub fn theme(variant: Option<&str>) -> Value {
                     _ => format!("{provider}.stale"),
                 };
                 let render = format!("{condition} && {slot}.visible");
-                // Only these rows are held for a new login without a reading.
-                let can_wait = matches!(key.as_str(), "claude.session" | "claude.weekly");
+                // Codex can report different windows. Borrow one position
+                // without claiming a period or showing an empty gauge.
+                let codex_slot = key == "codex.weekly";
+                let claude_slot = matches!(key.as_str(), "claude.session" | "claude.weekly");
+                let can_wait = codex_slot || claude_slot;
                 let known_reading = if can_wait {
                     format!("{render} && !{slot}.waiting")
                 } else {
@@ -147,12 +150,16 @@ pub fn theme(variant: Option<&str>) -> Value {
                     period["content"]["font_size"] =
                         json!(format!("if({provider}.weekly.label == '30d', 10, 12)"));
                 }
-                layers.push(period);
                 let mut bar = layer("segments", 43.0, 29);
+                if codex_slot {
+                    period["render"] = json!(known_reading);
+                    bar["render"] = json!(known_reading);
+                }
+                layers.push(period);
                 bar["y"] = json!(format!("{slot}.y + 1"));
                 bar["height"] = json!("11");
                 bar["content"] = spec["segments"].clone();
-                bar["content"]["value"] = json!(if can_wait {
+                bar["content"]["value"] = json!(if claude_slot {
                     format!("if({slot}.waiting, 0, {key}.display)")
                 } else {
                     format!("{key}.display")
@@ -183,7 +190,7 @@ pub fn theme(variant: Option<&str>) -> Value {
                 dot["content"] = reading("·", "center");
                 layers.push(dot);
                 let mut marker = layer("stale", 105.5, 8);
-                marker["render"] = json!(format!("{render} && ({stale})"));
+                marker["render"] = json!(format!("{known_reading} && ({stale})"));
                 if agy {
                     marker["content"] = reading("!", "center");
                 } else {
@@ -197,7 +204,7 @@ pub fn theme(variant: Option<&str>) -> Value {
                 if agy {
                     has_reset.push_str(&format!(" && !({stale})"));
                 }
-                let known = format!("{render} && {has_reset}");
+                let known = format!("{known_reading} && {has_reset}");
                 let mut time = layer("time", 113.0, 34);
                 time["render"] = json!(format!("{known} && {left} > 0 && {left} < 86400"));
                 time["content"] = reading(&format!("{{{left}:duration_grid}}"), "left");

@@ -4,6 +4,14 @@ Notable changes to Limitik (formerly Claude Code Usage Monitor) are documented h
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), with
 changes grouped into Added, Changed, Fixed, and Removed where applicable.
 
+## [Unreleased]
+
+### Fixed
+
+- When a refresh fails and the selected Codex account has no reading,
+  the built-in Icon Grid keeps the Codex icon and shows `--` until
+  the next reading arrives.
+
 ## [2.24.3] - 2026-12-26
 
 ### Fixed

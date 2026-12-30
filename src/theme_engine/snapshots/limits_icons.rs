@@ -1035,18 +1035,18 @@ fn grid_timers_fit_all_languages_and_scales() {
     FIXED_RENDER.set(None);
 }
 
-/// A tracked Claude account without a reading, beside live Codex and Gemini.
-fn without_claude_reading(
+fn without_reading(
+    missing: ProviderId,
     error: Option<crate::poller::PollError>,
 ) -> (std::time::SystemTime, AppUsageData) {
     let (now, base) = compact_readings();
     let mut data: AppUsageData = base
         .iter()
-        .filter(|(provider, _)| *provider != ProviderId::Claude)
+        .filter(|(provider, _)| *provider != missing)
         .map(|(provider, usage)| (provider, usage.clone()))
         .collect();
     data.accounts.push(crate::models::AccountUsage {
-        provider: ProviderId::Claude,
+        provider: missing,
         profile: Default::default(),
         source_signature: "fixture".into(),
         source_path: None,
@@ -1055,6 +1055,118 @@ fn without_claude_reading(
         selected: true,
     });
     (now, data)
+}
+
+#[test]
+fn codex_waiting_keeps_one_unlabelled_row_until_the_weekly_reading_returns() {
+    use crate::poller::PollError;
+    let mut theme = icons();
+    for palette in [
+        IconGridPalette::ServiceColors,
+        IconGridPalette::Graphite,
+        IconGridPalette::FullGraphite,
+    ] {
+        theme.apply_icon_grid_palette(palette);
+        let root = &theme.surfaces[0];
+        for (dark, countdown) in [(true, false), (false, true)] {
+            let (now, mut data) =
+                without_reading(ProviderId::Codex, Some(PollError::RequestFailed));
+            FIXED_RENDER.set(Some((now, dark)));
+            let runtime = ThemeRuntime::new(true, true, true).with_countdown(countdown);
+            for recovered in [false, true] {
+                if recovered {
+                    let mut usage = compact_readings().1.get(ProviderId::Codex).unwrap().clone();
+                    usage.weekly.percentage = 31.0;
+                    data.accounts[0].usage = Some(usage);
+                    data.accounts[0].error = None;
+                    data.select_accounts(&Default::default());
+                }
+                let canvas = Canvas::default();
+                let (layers, warnings) =
+                    resolve_objects_for(root, &canvas, &root.children, Some(&data), runtime);
+                assert!(warnings.is_empty(), "{warnings:?}");
+                let ctx = DataContext::from_usage_with_runtime(Some(&data), &canvas, runtime);
+                let image = render_theme_surface_with_runtime_at_scale(
+                    &theme,
+                    0,
+                    Some(&data),
+                    runtime,
+                    1.5,
+                );
+                assert!(image.warnings.is_empty(), "{:?}", image.warnings);
+                save_preview(
+                    &image,
+                    dark,
+                    &format!("codex-{palette:?}-{dark}-{recovered}"),
+                );
+                let codex: Vec<_> = layers
+                    .iter()
+                    .filter(|l| l.source.id.contains("codex-"))
+                    .collect();
+                let labels: Vec<_> = codex
+                    .iter()
+                    .filter_map(|l| match &l.source.content {
+                        SceneContent::Text { template, .. } => {
+                            Some(format_template(template, &ctx))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if recovered {
+                    let percentage = if countdown { "69%" } else { "31%" };
+                    assert_eq!(labels, ["7d", percentage, "·", "10:10"]);
+                } else {
+                    assert_eq!(labels, ["--"]);
+                    assert_eq!(codex.len(), 2);
+                    for prefix in ["grid", "cells"] {
+                        for window in ["five_hour", "weekly", "credits"] {
+                            assert_eq!(
+                                ctx.get(&format!("{prefix}.codex.{window}.visible")),
+                                Some(0.)
+                            );
+                        }
+                    }
+                }
+                let mark = codex
+                    .iter()
+                    .find(|l| l.source.id.starts_with("mark-"))
+                    .unwrap();
+                assert_eq!((mark.x, mark.y), (157., 31.));
+            }
+            FIXED_RENDER.set(None);
+        }
+    }
+}
+
+#[test]
+fn codex_waiting_requires_a_selected_enabled_account_with_a_login() {
+    use crate::poller::PollError;
+    let theme = icons();
+    let root = &theme.surfaces[0];
+    for (error, enabled, profile, selected, waits) in [
+        (None, true, true, true, true),
+        (Some(PollError::HttpStatus(429)), true, true, true, true),
+        (Some(PollError::TokenExpired), true, true, true, true),
+        (Some(PollError::AuthRequired), true, true, true, true),
+        (Some(PollError::NoCredentials), true, true, true, false),
+        (None, false, true, true, false),
+        (None, true, false, true, false),
+        (None, true, true, false, false),
+    ] {
+        let (_, mut data) = without_reading(ProviderId::Codex, error);
+        data.accounts[0].profile.enabled = profile;
+        data.accounts[0].selected = selected;
+        let runtime = ThemeRuntime::new(true, enabled, true);
+        let (layers, warnings) = resolve_objects_for(
+            root,
+            &Canvas::default(),
+            &root.children,
+            Some(&data),
+            runtime,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(layers.iter().any(|l| l.source.id.contains("codex-")), waits);
+    }
 }
 
 #[test]
@@ -1087,7 +1199,7 @@ fn claude_keeps_its_rows_while_a_new_login_has_no_reading() {
             ),
             ("other", Some(PollError::RequestFailed), true, false, false),
         ] {
-            let (now, mut data) = without_claude_reading(error);
+            let (now, mut data) = without_reading(ProviderId::Claude, error);
             data.accounts[0].selected = selected;
             for (dark, countdown) in [(true, false), (true, true), (false, false), (false, true)] {
                 FIXED_RENDER.set(Some((now, dark)));
@@ -1111,6 +1223,17 @@ fn claude_keeps_its_rows_while_a_new_login_has_no_reading() {
                 // variables must keep hiding a service without a reading.
                 assert_eq!(context.get("grid.claude.session.visible"), Some(0.0));
                 assert_eq!(context.get("grid.columns"), Some(1.0));
+                // Saved copies from 2.24.1 through 2.24.3 can still show Claude waiting.
+                for window in ["session", "weekly"] {
+                    let slot = format!("cells.claude.{window}");
+                    assert_eq!(
+                        context.get(&format!("{slot}.visible")),
+                        Some(waits as u8 as f64)
+                    );
+                    if waits {
+                        assert_eq!(context.get(&format!("{slot}.waiting")), Some(1.0));
+                    }
+                }
                 if waits {
                     let mut ids: Vec<_> = claude
                         .iter()
